@@ -27,6 +27,13 @@ class TestHSIGenePipelineStructure(unittest.TestCase):
         self.assertIsNone(out.images)
         self.assertIsNone(out.latents)
 
+    def test_output_dataclass_with_values(self):
+        images = np.zeros((1, 256, 256, 48))
+        latents = torch.zeros(1, 4, 64, 64)
+        out = HSIGeneOutput(images=images, latents=latents)
+        np.testing.assert_array_equal(out.images, images)
+        self.assertTrue(torch.equal(out.latents, latents))
+
 
 class TestSchedulerConfig(unittest.TestCase):
     """Verify the default scheduler matches the original LDM schedule."""
@@ -55,7 +62,7 @@ class TestSchedulerConfig(unittest.TestCase):
     def test_set_timesteps_leading(self):
         self.scheduler.set_timesteps(50)
         ts = self.scheduler.timesteps.cpu().numpy()
-        # Should be [980, 960, ..., 20, 0] – 50 values
+        # Should be [980, 960, ..., 20, 0] - 50 values
         self.assertEqual(len(ts), 50)
         self.assertEqual(ts[0], 980)
         self.assertEqual(ts[-1], 0)

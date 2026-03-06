@@ -89,6 +89,7 @@ class HSIGenePipeline(DiffusionPipeline):
         local_conditions: Optional[torch.Tensor] = None,
         global_conditions: Optional[torch.Tensor] = None,
         metadata: Optional[torch.Tensor] = None,
+        condition_resolution: int = 512,
         guidance_scale: float = 1.0,
         negative_prompt: Optional[Union[str, List[str]]] = None,
         generator: Optional[torch.Generator] = None,
@@ -111,6 +112,8 @@ class HSIGenePipeline(DiffusionPipeline):
             local_conditions: Local condition tensor ``(B, C, H, W)``.
             global_conditions: Global condition tensor ``(B, D)``.
             metadata: Metadata tensor ``(D,)`` or ``(B, D)``.
+            condition_resolution: Spatial resolution for default (zero) local
+                conditions when *local_conditions* is ``None``.
             guidance_scale: Classifier-free guidance scale (1.0 = disabled).
             negative_prompt: Negative prompt(s) for CFG.
             generator: Optional ``torch.Generator`` for reproducibility.
@@ -138,11 +141,10 @@ class HSIGenePipeline(DiffusionPipeline):
 
         text_embedding = self.crs_model.get_learned_conditioning(prompts)
 
-        # 2. Prepare local conditions (default: zeros at 512x512)
-        resolution = 512
+        # 2. Prepare local conditions (default: zeros)
         if local_conditions is None:
             local_conditions = torch.zeros(
-                num_samples, 18, resolution, resolution,
+                num_samples, 18, condition_resolution, condition_resolution,
                 device=device, dtype=torch.float32,
             )
         else:
