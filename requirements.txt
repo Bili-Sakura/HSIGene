@@ -1,6 +1,7 @@
 addict==2.4.0
 albumentations==1.4.14
 basicsr==1.4.2
+diffusers>=0.25.0
 cityscapesscripts==2.2.3
 einops==0.6.1
 lmdb==1.5.1
