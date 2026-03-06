@@ -4,10 +4,8 @@ sys.path.append("./latentdiff")
 sys.path.append("./models")
 from os.path import join
 from scipy.io import loadmat
-import matplotlib.pyplot as plt
 import utils.config as config
-from models.util import create_model, load_state_dict
-from models.ddim_hacked import DDIMSampler
+from pipelines import HSIGenePipeline
 import cv2
 import einops
 import numpy as np
@@ -107,35 +105,26 @@ global_control = torch.from_numpy(global_maps.copy()).float().cuda().clone()
 global_control = torch.stack([global_control for _ in range(num_samples)], dim=0)
 metadata_control=torch.from_numpy(metadata_emb.copy()).float().cuda().clone().squeeze()
 
-model = create_model('configs/inference.yaml').cpu()
-state_dict = load_state_dict('checkpoints/last.ckpt', location='cpu')
+pipe = HSIGenePipeline.from_single_file(
+    'configs/inference.yaml',
+    'checkpoints/last.ckpt',
+    device='cuda',
+)
 
-model.load_state_dict(state_dict, strict=False)
-model = model.cuda()
-model = model.eval()
-
-ddim_sampler = DDIMSampler(model)
-if config.save_memory:
-    model.low_vram_shift(is_diffusing=False)
-cond = {"local_control": [local_control], "c_crossattn": [model.get_learned_conditioning([prompt] * num_samples)],
-        'global_control': [global_control], "metadata": [metadata_control]}
-shape = (4, H // 4, W // 4)
-if config.save_memory:
-    model.low_vram_shift(is_diffusing=True)
-
-
-## add x_T
-samples, _ = ddim_sampler.sample(ddim_steps, num_samples,
-                                                shape, metadata_control,conditioning=cond, verbose=False, eta=0.0,
-                                                unconditional_guidance_scale=1,
-                                                unconditional_conditioning=None, global_strength=global_strength)
-if config.save_memory:
-    model.low_vram_shift(is_diffusing=False)
-x_samples = model.decode_first_stage(samples)
-x_samples = einops.rearrange(x_samples, 'b c h w -> b h w c').cpu().numpy()
-x_samples = x_samples * 0.5 + 0.5
-results = [(x_samples[i]*255).clip(0, 255).astype(np.uint8)
-           for i in range(num_samples)]
+result = pipe(
+    prompt=prompt,
+    num_samples=num_samples,
+    height=H,
+    width=W,
+    num_inference_steps=ddim_steps,
+    global_strength=global_strength,
+    local_conditions=local_control,
+    global_conditions=global_control,
+    metadata=metadata_control,
+    guidance_scale=1.0,
+    save_memory=config.save_memory,
+)
+results = [(img * 255).clip(0, 255).astype(np.uint8) for img in result.images]
 
 
 save_path = os.path.join(save_dir, fns, '_'.join(conditions_names))
