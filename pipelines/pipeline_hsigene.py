@@ -108,97 +108,265 @@ class HSIGeneOutput(BaseOutput):
     latents: Optional[torch.Tensor] = None
 
 
+_COMPONENT_NAMES = (
+    "unet", "vae", "text_encoder", "local_adapter",
+    "global_content_adapter", "global_text_adapter", "metadata_encoder",
+)
+
+_TARGET_MAP = {
+    "hsigene_models.HSIGeneUNet": "unet.model.HSIGeneUNet",
+    "hsigene.HSIGeneUNet": "unet.model.HSIGeneUNet",
+    "hsigene_models.HSIGeneAutoencoderKL": "vae.model.HSIGeneAutoencoderKL",
+    "hsigene.HSIGeneAutoencoderKL": "vae.model.HSIGeneAutoencoderKL",
+    "ldm.modules.encoders.modules.FrozenCLIPEmbedder": "text_encoder.model.CLIPTextEncoder",
+    "hsigene.CLIPTextEncoder": "text_encoder.model.CLIPTextEncoder",
+    "models.local_adapter.LocalAdapter": "local_adapter.model.LocalAdapter",
+    "hsigene.LocalAdapter": "local_adapter.model.LocalAdapter",
+    "models.global_adapter.GlobalContentAdapter": "global_content_adapter.model.GlobalContentAdapter",
+    "hsigene.GlobalContentAdapter": "global_content_adapter.model.GlobalContentAdapter",
+    "models.global_adapter.GlobalTextAdapter": "global_text_adapter.model.GlobalTextAdapter",
+    "hsigene.GlobalTextAdapter": "global_text_adapter.model.GlobalTextAdapter",
+    "models.metadata_embedding.metadata_embeddings": "metadata_encoder.model.metadata_embeddings",
+    "hsigene.metadata_embeddings": "metadata_encoder.model.metadata_embeddings",
+}
+
+
+def ensure_ldm_path(pretrained_model_name_or_path: Union[str, Path]) -> Path:
+    """Add model repo to path so hsigene can be imported. Returns resolved path."""
+    path = Path(pretrained_model_name_or_path)
+    if not path.exists():
+        from huggingface_hub import snapshot_download
+        path = Path(snapshot_download(pretrained_model_name_or_path))
+    path = path.resolve()
+    s = str(path)
+    if s not in sys.path:
+        sys.path.insert(0, s)
+    return path
+
+
+def load_component(model_path: Path, name: str):
+    """Load a single component (unet, vae, text_encoder, etc.)."""
+    path = Path(model_path)
+    root = path.parent if path.name in _COMPONENT_NAMES and (path / "config.json").exists() else path
+    ensure_ldm_path(root)
+    comp_path = path if (path / "config.json").exists() and path.name in _COMPONENT_NAMES else path / name
+    with open(comp_path / "config.json") as f:
+        cfg = json.load(f)
+    target = cfg.pop("_target", None)
+    if not target:
+        raise ValueError(f"No _target in {comp_path / 'config.json'}")
+    target = _TARGET_MAP.get(target, target)
+    cls_ref = _get_class(target)
+    params = {k: v for k, v in cfg.items() if not k.startswith("_")}
+    comp = cls_ref(**params)
+    for wfile in ("diffusion_pytorch_model.safetensors", "diffusion_pytorch_model.bin"):
+        wp = comp_path / wfile
+        if wp.exists():
+            if wfile.endswith(".safetensors"):
+                from safetensors.torch import load_file
+                state = load_file(str(wp))
+            else:
+                try:
+                    state = torch.load(wp, map_location="cpu", weights_only=True)
+                except TypeError:
+                    state = torch.load(wp, map_location="cpu")
+            comp.load_state_dict(state, strict=True)
+            break
+    comp.eval()
+    return comp
+
+
+def load_components(model_path: Union[str, Path]) -> dict:
+    """Load all pipeline components."""
+    path = Path(ensure_ldm_path(model_path))
+    if path.name in _COMPONENT_NAMES and (path / "config.json").exists():
+        path = path.parent
+    scheduler = DDIMScheduler.from_pretrained(path / "scheduler")
+    components = {}
+    for name in _COMPONENT_NAMES:
+        components[name] = load_component(path, name)
+    scale_factor = 0.18215
+    if (path / "model_index.json").exists():
+        with open(path / "model_index.json") as f:
+            scale_factor = json.load(f).get("scale_factor", scale_factor)
+    components["scheduler"] = scheduler
+    components["scale_factor"] = scale_factor
+    return components
+
+
+def _is_component_list(v):
+    """Check if value is raw config format [library, class_name]."""
+    return isinstance(v, (list, tuple)) and len(v) == 2 and isinstance(v[0], str) and isinstance(v[1], str)
+
+
+def _resolve_model_root(candidate: Optional[Union[str, Path]]) -> Optional[Path]:
+    """Resolve candidate path/repo to model root containing model_index.json."""
+    if not candidate:
+        return None
+    try:
+        path = Path(candidate)
+        if not path.exists():
+            from huggingface_hub import snapshot_download
+            path = Path(snapshot_download(str(candidate)))
+        path = path.resolve()
+        if (path / "model_index.json").exists():
+            return path
+        cur = path
+        for _ in range(5):
+            parent = cur.parent
+            if parent == cur:
+                break
+            if (parent / "model_index.json").exists():
+                return parent
+            cur = parent
+    except Exception:
+        return None
+    return None
+
+
 class HSIGenePipeline(DiffusionPipeline):
     """Custom diffusers pipeline for HSIGene hyperspectral image generation.
 
     Supports conditional generation with local controls (HED, segmentation,
     sketch, MLSD), global controls (content, text), and metadata embeddings.
 
-    Args:
-        crs_model: The CRSControlNet model instance.
-        scheduler: A diffusers scheduler (e.g. ``DDIMScheduler``).
+    AeroGen-style: compatible with DiffusionPipeline.from_pretrained(..., custom_pipeline=...).
     """
 
-    def __init__(self, crs_model, scheduler):
-        super().__init__()
-        self.register_modules(scheduler=scheduler)
-        self.crs_model = crs_model
-
-    @classmethod
-    def from_pretrained(cls, pretrained_model_name_or_path: Union[str, Path], device: Optional[str] = None, **kwargs):
-        """Load from a diffusers-format directory (created by convert_to_diffusers.py).
-
-        Args:
-            pretrained_model_name_or_path: Path to the diffusers-format directory.
-            device: Device to load the model onto.
-
-        Returns:
-            HSIGenePipeline instance.
-        """
-        path = Path(pretrained_model_name_or_path)
-        if not path.exists():
-            from huggingface_hub import snapshot_download
-            path = Path(snapshot_download(pretrained_model_name_or_path))
-        path = path.resolve()
-
-        # Add repo to path for model imports
-        sys.path.insert(0, str(path))
-        try:
-            return cls._load_from_pretrained(path, device, **kwargs)
-        finally:
-            if str(path) in sys.path:
-                sys.path.remove(str(path))
-
-    @classmethod
-    def _load_from_pretrained(cls, path: Path, device: Optional[str], **kwargs):
-        scheduler = DDIMScheduler.from_pretrained(path / "scheduler")
-
-        def load_component(name: str):
-            comp_path = path / name
-            with open(comp_path / "config.json") as f:
-                cfg = json.load(f)
-            target = cfg.pop("_target", None)
-            if target:
-                cls_ref = _get_class(target)
-                comp = cls_ref(**{k: v for k, v in cfg.items() if not k.startswith("_")})
+    def register_modules(self, **kwargs):
+        """Override to handle list-format component specs from diffusers config."""
+        for name, module in kwargs.items():
+            if module is None or (isinstance(module, (tuple, list)) and len(module) > 0 and module[0] is None):
+                self.register_to_config(**{name: (None, None)})
+                setattr(self, name, module)
+            elif _is_component_list(module):
+                self.register_to_config(**{name: (module[0], module[1])})
+                setattr(self, name, module)
             else:
-                raise ValueError(f"No _target in {comp_path / 'config.json'}")
-            for wfile in ["diffusion_pytorch_model.safetensors", "diffusion_pytorch_model.bin"]:
-                wp = comp_path / wfile
-                if wp.exists():
-                    if wfile.endswith(".safetensors"):
-                        from safetensors.torch import load_file
-                        state = load_file(str(wp))
-                    else:
-                        try:
-                            state = torch.load(wp, map_location="cpu", weights_only=True)
-                        except TypeError:
-                            state = torch.load(wp, map_location="cpu")
-                    comp.load_state_dict(state, strict=True)
+                from diffusers.pipelines.pipeline_loading_utils import _fetch_class_library_tuple
+                library, class_name = _fetch_class_library_tuple(module)
+                self.register_to_config(**{name: (library, class_name)})
+                setattr(self, name, module)
+
+    def __init__(
+        self,
+        unet=None,
+        vae=None,
+        text_encoder=None,
+        local_adapter=None,
+        global_content_adapter=None,
+        global_text_adapter=None,
+        metadata_encoder=None,
+        scheduler=None,
+        crs_model=None,
+        scale_factor=0.18215,
+        model_path: Optional[Union[str, Path]] = None,
+        _name_or_path: Optional[Union[str, Path]] = None,
+    ):
+        super().__init__()
+        if crs_model is not None:
+            self.register_modules(crs_model=crs_model, scheduler=scheduler)
+        else:
+            components_are_lists = any(
+                _is_component_list(x)
+                for x in (
+                    unet,
+                    vae,
+                    text_encoder,
+                    local_adapter,
+                    global_content_adapter,
+                    global_text_adapter,
+                    metadata_encoder,
+                )
+                if x is not None
+            )
+            if components_are_lists:
+                model_root = (
+                    _resolve_model_root(model_path)
+                    or _resolve_model_root(_name_or_path)
+                    or _resolve_model_root(getattr(getattr(self, "config", None), "_name_or_path", None))
+                )
+                if model_root is None:
+                    raise ValueError(
+                        "HSIGene received raw config placeholders but could not resolve model path. "
+                        "Pass `model_path` to HSIGenePipeline or load via "
+                        "`DiffusionPipeline.from_pretrained(<path>, custom_pipeline=<pipeline_file>)` "
+                        "with a valid local model directory."
+                    )
+                loaded = load_components(model_root)
+                unet = loaded["unet"]
+                vae = loaded["vae"]
+                text_encoder = loaded["text_encoder"]
+                local_adapter = loaded["local_adapter"]
+                global_content_adapter = loaded["global_content_adapter"]
+                global_text_adapter = loaded["global_text_adapter"]
+                metadata_encoder = loaded["metadata_encoder"]
+                scheduler = loaded["scheduler"] if scheduler is None else scheduler
+                scale_factor = loaded["scale_factor"]
+            crs_model = _CRSModelWrapper(
+                unet=unet,
+                vae=vae,
+                text_encoder=text_encoder,
+                local_adapter=local_adapter,
+                global_content_adapter=global_content_adapter,
+                global_text_adapter=global_text_adapter,
+                metadata_emb=metadata_encoder,
+                scale_factor=scale_factor,
+            )
+            self.register_modules(
+                unet=unet,
+                vae=vae,
+                text_encoder=text_encoder,
+                local_adapter=local_adapter,
+                global_content_adapter=global_content_adapter,
+                global_text_adapter=global_text_adapter,
+                metadata_encoder=metadata_encoder,
+                scheduler=scheduler,
+                crs_model=crs_model,
+            )
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        pretrained_model_name_or_path: Union[str, Path],
+        device: Optional[Union[str, torch.device]] = None,
+        subfolder: Optional[str] = None,
+        **kwargs,
+    ):
+        """Load from diffusers-format directory. Supports subfolder for single-component loading."""
+        path = Path(ensure_ldm_path(pretrained_model_name_or_path))
+        subfolder = kwargs.pop("subfolder", subfolder)
+
+        if subfolder in _COMPONENT_NAMES:
+            return load_component(path, subfolder)
+
+        if path.name in _COMPONENT_NAMES and (path / "config.json").exists():
+            ensure_ldm_path(path.parent)
+            return load_component(path.parent, path.name)
+
+        if not (path / "model_index.json").exists():
+            for _ in range(5):
+                parent = path.parent
+                if (parent / "model_index.json").exists():
+                    path = parent
                     break
-            comp.eval()
-            return comp
+                if parent == path:
+                    break
+                path = parent
 
-        unet = load_component("unet")
-        vae = load_component("vae")
-        text_encoder = load_component("text_encoder")
-        local_adapter = load_component("local_adapter")
-        global_content_adapter = load_component("global_content_adapter")
-        global_text_adapter = load_component("global_text_adapter")
-        metadata_emb = load_component("metadata_encoder")
-
-        with open(path / "model_index.json") as f:
-            model_index = json.load(f)
-        scale_factor = model_index.get("scale_factor", 0.18215)
-
-        crs_model = _CRSModelWrapper(
-            unet=unet, vae=vae, text_encoder=text_encoder,
-            local_adapter=local_adapter, global_content_adapter=global_content_adapter,
-            global_text_adapter=global_text_adapter, metadata_emb=metadata_emb,
-            scale_factor=scale_factor,
+        components = load_components(path)
+        pipe = cls(
+            unet=components["unet"],
+            vae=components["vae"],
+            text_encoder=components["text_encoder"],
+            local_adapter=components["local_adapter"],
+            global_content_adapter=components["global_content_adapter"],
+            global_text_adapter=components["global_text_adapter"],
+            metadata_encoder=components["metadata_encoder"],
+            scheduler=components["scheduler"],
+            scale_factor=components["scale_factor"],
         )
-        pipe = cls(crs_model=crs_model, scheduler=scheduler)
-        if device:
+        if device is not None:
             pipe = pipe.to(device)
         return pipe
 

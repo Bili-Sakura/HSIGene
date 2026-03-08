@@ -35,7 +35,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--num-samples', type=int, default=5)
 parser.add_argument('--ddim-steps', type=int, default=50)
 parser.add_argument('--global-strength', type=float, default=1.0)
-parser.add_argument('--conditions', type=str, default='', help='hed, segmentation, sketch, mlsd, content, text')
+parser.add_argument('--conditions', type=str, default='', help='single condition: hed, segmentation, sketch, mlsd, content, or text')
 parser.add_argument('--prompt', type=str, default='', choices=['Farmland', 'Architecture', 'City Building', 'Wasteland'])
 parser.add_argument('--condition-dir', type=str, default='data_prepare/conditions')
 parser.add_argument('--fns', type=str, default='samples')
@@ -59,9 +59,17 @@ H=256
 W=256
 
 
-conditions_names = conditions.split(' ')
+conditions_names = [c for c in conditions.split(' ') if c]
 number_cond_dict = {'hed': 1, 'segmentation':3, 'sketch':5, 'mlsd':6, 'content':7, 'text':0}
 cond_number_dict = {1:'hed', 3:'segmentation', 5:'sketch', 6:'mlsd', 7:'content', 0:'text'}
+if len(conditions_names) != 1:
+    raise ValueError(
+        "--conditions must contain exactly one task condition "
+        "(hed, segmentation, sketch, mlsd, content, or text)."
+    )
+unknown_conditions = [t for t in conditions_names if t not in number_cond_dict]
+if unknown_conditions:
+    raise ValueError(f"Unknown condition(s): {unknown_conditions}")
 number_cond = [number_cond_dict[t] for t in conditions_names]
 
 resolution = 512
